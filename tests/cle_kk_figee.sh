@@ -19,7 +19,10 @@ FIGEE=fe23de315cfc449df36f16d2b4403b2b4a878b55b525ef4a820858646fa9c728
 # 18/11 : 0498 (variantes connues en QoS haute, reserve AIR indexee) : ordonnancement de kkvar et compteurs seulement
 # dans kk_shader.c, ni MSL ni format serialise touches ; partie D4 du 18/11 (26,5 min, caches du joueur reutilises,
 # rendu normal). Comparaison des UUID vulkaninfo non faite.
-CALCULEE_VERIFIEE=0cd6be94580bb977dddf002a66b7ad6cdb0c6a3530e01d85fe75cea63873b73e
+# 28/11 : 0501 (relus legers) : liberation et relecture de l'AIR dans kk_shader.c, drapeau de fil autour de la
+# deserialisation dans vk_pipeline_cache.c ; generateur MSL et format serialise inchanges (temoin : serialisation apres
+# liberation identique octet pour octet a l'entree disque). Partie D4 du 28/11 avec CIDRE_RELUS_LEGERS=1, rendu normal.
+CALCULEE_VERIFIEE=fb7214845f2d8a55ab32bd611d4afb2ba53ba601ce98f2a332aa17e5169c2d8d
 case ${1:-} in
    valeur)
       case ${CIDRE_KK_CODEGEN_FIGE:-$FIGEE} in 0) echo "" ;; *) echo "${CIDRE_KK_CODEGEN_FIGE:-$FIGEE}" ;; esac ;;

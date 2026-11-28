@@ -222,6 +222,7 @@ lanceur les pose (variables `CIDRE_*`, dites au journal sur la ligne `kk`) :
 | `preparation_shaders` | `true` | préparation des shaders avant le lancement (`tests/preparer_shaders.sh`, `PREPARATION_SHADERS.md`) : les pipelines liés lors des parties précédentes (`compilation_kk` avec `fond` et `base_pipelines`) et pas encore compilés pour ce KosmicKrisp, ce GPU et ce macOS ; `false` ou `CIDRE_PREPARATION_SHADERS=0` la coupent ; `"tout"` (ou `CIDRE_PREPARATION_SHADERS=tout`) : toute la base du jeu, pipelines jamais liés compris (zones jamais visitées) ; rien si tout est chaud |
 | `attente_present` | `""` | `"gpu"` : `vkWaitForPresentKHR` rend à la fin du GPU (0470, `CIDRE_WSI_ATTENTE_PRESENT=gpu`) |
 | `nan_strict` | `false` | `true` : comparaisons NaN strictes de l'AIR direct (0440) et select des txf sur poignée nulle (0402), `CIDRE_NAN_STRICT=1` (0495) ; Diablo IV seulement, ~4 % de GPU ailleurs |
+| `relus_legers` | `false` | `true` : l'AIR des nuanceurs relus du cache disque et jamais lancés est libéré, puis relu au premier lancement, `CIDRE_RELUS_LEGERS=1` (0501) ; Diablo IV (~0,7 Go d'AIR froid) |
 | `cadence` | `0` | `CIDRE_WSI_CADENCE=<Hz>` : chaque image affichée au moins 1/Hz s (0461) |
 
 Côté FEX : `fex_disque = true` (cache disque de blocs de Cidre, 0366-0493, `CIDRE_FEX_DISQUE=1`) et
@@ -292,7 +293,7 @@ lanceur = "steam"                  # steam, epic, gog, battlenet (id bnet-<code>
 # langue, journal_detaille, maj_avant_lancement, tso, tso_sans, tso_msvc, sync_local, vsync, hud, overlay, async, narrow_barriers,
 # garde_index, fils_compilation, eac_untrusted, luajit, plein_ecran, mode_emule, gamemode,
 # dx12, d3d11, d3d9, metalfx, dlss, generation_images, clavier, deck, fex_cache_disque, fex_x87_reduit, fex_maxinst, fex_multiblock, ilot,
-# fex_disque, fex_smc_chaud, compilation_kk, preparation_shaders, attente_present, nan_strict, cadence,
+# fex_disque, fex_smc_chaud, compilation_kk, preparation_shaders, attente_present, nan_strict, relus_legers, cadence,
 # arguments, exe_sans_anticheat, dll_overrides, windows_version, knowndlls, sortie_normale, sortie_normale_apres, dependances
 # (dependances : NON appliquee, aucun installeur ; le lanceur la nomme au journal).
 # On n'y met que ce qui diffère de [defaut].

@@ -47,6 +47,9 @@ attente_present = "gpu"
 # Comparaisons NaN strictes de l'AIR direct (0440) et select des txf sur poignee nulle (0402) : sans elles, tuiles
 # noires a l'ecran de selection du personnage. Coupees pour les autres jeux (0495 : -4 % sur Demonologist).
 nan_strict = true
+# AIR des nuanceurs relus du cache disque et jamais lances libere, relu au premier lancement (0501) : 45 844 nuanceurs
+# relus pour ~3 000 lances, 706 Mo d'AIR liberes, 0 relecture ratee (M1, 28/11, joueur : « c'etait parfait »).
+relus_legers = true
 # Preparation des shaders (PREPARATION_SHADERS.md) : toute la base de pipelines (~22 000 crees au chargement), pas
 # seulement ceux deja lies : sans elle, saccades a chaque zone neuve (joueur, 16/11, 1.5.23 candidate). M1 Max, cache
 # froid : 3 min 31 s, 0 echec, ~3,3 Gio ; ensuite, au bind, 0 absent du cache et 300/300 pipelines depuis l'archive.

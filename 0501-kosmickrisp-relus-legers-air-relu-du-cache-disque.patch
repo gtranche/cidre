@@ -1,0 +1,687 @@
+Generated-by: LLM
+
+KosmicKrisp : AIR (et, en mode 2, MSL compresse) des nuanceurs paresseux relus du cache disque et jamais lances libere,
+relu du cache disque mesa au premier lancement de la bibliotheque (CIDRE_RELUS_LEGERS=1|2, coupe par defaut)
+
+Diablo IV relit 30 000 a 46 000 nuanceurs du cache 0430 et en lance moins de 7 % : chacun gardait son AIR et son MSL
+compresse toute la vie du processus. Seuls les objets lus du disque (drapeau de fil vk_cidre_relu_disque pose dans
+vk_pipeline_cache.c autour de leur deserialisation) sont liberes. Relecture dans kk_msl_restaurer : longueurs, point
+d'entree, empreinte XXH3 ; relecture ratee -> repli MSL en mode 1, bibliotheque perdue en mode 2. La serialisation
+(vkGetPipelineCacheData) relit dans des tampons locaux : sortie identique octet pour octet a l'entree disque.
+
+Rejeu hors jeu (M1 Max, 40 000 nuanceurs relus) : malloc 1 446 -> 796 Mo (mode 1), 453 Mo (mode 2), temps total
+inchange. Partie D4 du 28/11 (mode 1) : 45 844 liberes / 706 Mo d'AIR, 3 008 recharges en 505 ms (fil du bind 334,
+max 5,5 ms), 0 relecture ratee, rendu normal.
+
+diff -ru a/src/kosmickrisp/bridge/mtl_compiler.h b/src/kosmickrisp/bridge/mtl_compiler.h
+--- a/src/kosmickrisp/bridge/mtl_compiler.h	2026-11-23 07:59:49
++++ b/src/kosmickrisp/bridge/mtl_compiler.h	2026-11-23 08:15:09
+@@ -111,6 +111,8 @@
+ #endif /* MTL_COMPILER_H */
+ 
+ extern _Atomic uint32_t kk_stat_disque[16];
++/* Cidre (0501) : nuanceurs relus legers (voir kk_print_compile_stats). */
++extern _Atomic uint64_t kk_stat_legers[16];
+ /* Cidre (0441) : compteurs de la file de fond et des attentes au bind. */
+ extern _Atomic uint32_t kk_stat_fond[16];
+ extern _Atomic uint64_t kk_stat_fond_us[4];
+diff -ru a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+--- a/src/kosmickrisp/bridge/mtl_compiler.m	2026-11-23 07:59:49
++++ b/src/kosmickrisp/bridge/mtl_compiler.m	2026-11-23 08:15:09
+@@ -1401,6 +1401,7 @@
+ }
+ 
+ _Atomic uint32_t kk_stat_disque[16];
++_Atomic uint64_t kk_stat_legers[16];
+ _Atomic uint32_t kk_stat_fond[16];
+ _Atomic uint64_t kk_stat_fond_us[4];
+ _Atomic uint32_t kk_stat_fond2[16];
+@@ -1448,6 +1449,24 @@
+               atomic_load(&kk_stat_disque[0]), atomic_load(&kk_stat_disque[1]), atomic_load(&kk_stat_disque[2]),
+               atomic_load(&kk_stat_disque[3]), atomic_load(&kk_stat_disque[4]), atomic_load(&kk_stat_disque[6]),
+               atomic_load(&kk_stat_disque[5]), atomic_load(&kk_stat_disque[7]));
++   /* Cidre (0501) : nuanceurs relus legers (indices : kk_shader.c, kk_leger_*). */
++   if (atomic_load(&kk_stat_legers[0]) || atomic_load(&kk_stat_legers[3]) ||
++       atomic_load(&kk_stat_legers[10]) || atomic_load(&kk_stat_legers[11])) {
++      const char *m = getenv("CIDRE_RELUS_LEGERS");
++      fprintf(stderr, "KK compile: relus legers (0501, CIDRE_RELUS_LEGERS=%s) : %llu candidats (AIR %.1f Mo, MSL compresse "
++                      "%.1f Mo) ; %llu liberes / %.1f Mo (hachage %.1f ms) ; %llu recharges / %.1f ms (max %.2f ms ; "
++                      "fil du bind %llu / %.1f ms, max %.2f ms), %llu relectures ratees ; serialisations : %llu relues "
++                      "/ %.1f ms, %llu refusees\n",
++              m ? m : "0", (unsigned long long)atomic_load(&kk_stat_legers[0]),
++              atomic_load(&kk_stat_legers[1]) / 1048576.0, atomic_load(&kk_stat_legers[2]) / 1048576.0,
++              (unsigned long long)atomic_load(&kk_stat_legers[3]), atomic_load(&kk_stat_legers[4]) / 1048576.0,
++              atomic_load(&kk_stat_legers[12]) / 1e6, (unsigned long long)atomic_load(&kk_stat_legers[5]),
++              atomic_load(&kk_stat_legers[6]) / 1e6, atomic_load(&kk_stat_legers[7]) / 1e6,
++              (unsigned long long)atomic_load(&kk_stat_legers[8]), atomic_load(&kk_stat_legers[14]) / 1e6,
++              atomic_load(&kk_stat_legers[15]) / 1e6, (unsigned long long)atomic_load(&kk_stat_legers[9]),
++              (unsigned long long)atomic_load(&kk_stat_legers[10]), atomic_load(&kk_stat_legers[13]) / 1e6,
++              (unsigned long long)atomic_load(&kk_stat_legers[11]));
++   }
+    if (atomic_load(&kk_stat_disque[8]) || atomic_load(&kk_stat_disque[10]))
+       fprintf(stderr, "KK compile: paresseux : pipelines %u crees, %u lances ; bibliotheques %u relues, %u lancees\n",
+               atomic_load(&kk_stat_disque[8]), atomic_load(&kk_stat_disque[9]),
+diff -ru a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c	2026-11-23 07:59:49
++++ b/src/kosmickrisp/vulkan/kk_shader.c	2026-11-23 08:15:09
+@@ -11,6 +11,8 @@
+ #include <stdatomic.h>
+ #include <unistd.h>
+ #include "util/compress.h"
++#define XXH_INLINE_ALL
++#include "util/xxhash.h"
+ 
+ #include "kk_cmd_buffer.h"
+ #include "kk_debug.h"
+@@ -51,6 +53,7 @@
+ #include <time.h>
+ #include <pthread.h>
+ #include <pthread/qos.h>
++#include <malloc/malloc.h>
+ #include "util/set.h"
+ 
+ static bool kk_msl_restaurer(struct kk_shader *shader, mesa_shader_stage stage);
+@@ -6518,6 +6521,8 @@
+                                    const struct vk_features *enabled_features,
+                                    const VkAllocationCallbacks *pAllocator,
+                                    struct vk_shader **shaders_out);
++static bool kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
++                                struct blob *blob);
+ static VkResult kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+                                       uint32_t binary_version,
+                                       const VkAllocationCallbacks *pAllocator,
+@@ -6633,9 +6638,11 @@
+    struct blob_reader r;
+    blob_reader_init(&r, data, taille);
+    struct vk_shader *out = NULL;
++   vk_cidre_relu_disque = true;
+    VkResult res = kk_deserialize_shader(&dev->vk, &r,
+                                         dev->vk.physical->properties.shaderBinaryVersion,
+                                         &dev->vk.alloc, &out);
++   vk_cidre_relu_disque = false;
+    free(data);
+    if (res != VK_SUCCESS || out == NULL)
+       return NULL;
+@@ -6762,7 +6769,205 @@
+    return x < y ? -1 : x > y;
+ }
+ 
++/* Cidre (0501) : instantane memoire et temoin de serialisation du banc.
++ * CIDRE_BANC_INSTANTANE=<prefixe> : en fin de banc, nuanceurs encore vivants,
++ * malloc en usage, puis vmmap -summary et footprint du processus dans
++ * <prefixe>.vmmap et <prefixe>.footprint.
++ * CIDRE_LEGERS_TEMOIN=<fichier> : jusqu'a CIDRE_LEGERS_TEMOIN_N (500) nuanceurs
++ * du banc, legers d'abord, passent par un VkPipelineCache et
++ * vkGetPipelineCacheData ; chaque objet serialise est compare a son entree du
++ * cache disque ; donnees dans <fichier>, cles dans <fichier>.cles.
++ * CIDRE_LEGERS_TEMOIN_RELIRE=<fichier> (processus neuf, a la place du banc) :
++ * VkPipelineCache cree de ces donnees, chaque objet compare a l'entree disque,
++ * deserialise, sa bibliotheque construite. */
++VKAPI_ATTR VkResult VKAPI_CALL
++vk_common_GetPipelineCacheData(VkDevice _device, VkPipelineCache pipelineCache,
++                               size_t *pDataSize, void *pData);
++
++static int
++kk_banc_cmp_disque(struct kk_device *dev, const uint8_t *cle, const void *d, size_t n)
++{
++   struct disk_cache *cache = dev->vk.physical->disk_cache;
++   if (cache == NULL)
++      return -1;
++   cache_key key;
++   disk_cache_compute_key(cache, cle, KK_BASE_CLE, key);
++   size_t taille = 0;
++   void *data = disk_cache_get(cache, key, &taille);
++   if (data == NULL)
++      return -1;
++   const int r = taille == n && memcmp(data, d, n) == 0;
++   free(data);
++   return r;
++}
++
+ static void
++kk_banc_instantane(struct kk_device *dev)
++{
++   const char *pre = getenv("CIDRE_BANC_INSTANTANE");
++   if (pre == NULL || pre[0] != '/' || strchr(pre, '\'') != NULL)
++      return;
++   const int64_t t0 = os_time_get_nano();
++   while ((atomic_load(&dev->fond_en_file) != 0 || atomic_load(&kk_travaux_en_file) != 0) &&
++          os_time_get_nano() - t0 < 60ll * 1000000000ll)
++      usleep(10000);
++   malloc_statistics_t st;
++   malloc_zone_statistics(NULL, &st);
++   fprintf(stderr, "kk: banc instantane (0501) : malloc en usage %.1f Mo (alloue %.1f Mo), file de fond %u\n",
++           st.size_in_use / 1048576.0, st.size_allocated / 1048576.0, atomic_load(&dev->fond_en_file));
++   char cmd[2200];
++   snprintf(cmd, sizeof(cmd), "/usr/bin/vmmap -summary %d > '%s.vmmap' 2>&1; /usr/bin/footprint %d > '%s.footprint' 2>&1",
++            (int)getpid(), pre, (int)getpid(), pre);
++   if (system(cmd) != 0)
++      fprintf(stderr, "kk: banc instantane (0501) : vmmap/footprint en echec\n");
++}
++
++static void
++kk_banc_temoin_ecrire(struct kk_device *dev, struct vk_shader **sh, unsigned n)
++{
++   const char *f = getenv("CIDRE_LEGERS_TEMOIN");
++   if (f == NULL || f[0] != '/')
++      return;
++   const unsigned max = kk_env_u("CIDRE_LEGERS_TEMOIN_N", 500);
++   struct vk_pipeline_cache_create_info ci = {.force_enable = true, .skip_disk_cache = true};
++   struct vk_pipeline_cache *pc = vk_pipeline_cache_create(&dev->vk, &ci, NULL);
++   char chemin[1100];
++   snprintf(chemin, sizeof(chemin), "%s.cles", f);
++   FILE *fc = fopen(chemin, "wb");
++   if (pc == NULL || fc == NULL) {
++      if (fc)
++         fclose(fc);
++      if (pc)
++         vk_pipeline_cache_destroy(pc, NULL);
++      return;
++   }
++   unsigned pris = 0, legers = 0, egaux = 0, differents = 0, absents = 0, refuses = 0;
++   const uint64_t relues0 = atomic_load(&kk_stat_legers[10]);
++   for (unsigned passe = 0; passe < 2; passe++) {
++      for (unsigned i = 0; i < n && pris < max; i++) {
++         struct kk_shader *s = container_of(sh[i], struct kk_shader, vk);
++         const bool l = (atomic_load(&s->leger) & (KK_LEGER_AIR | KK_LEGER_MSL)) != 0;
++         if ((passe == 0) != l)
++            continue;
++         struct blob bl;
++         blob_init(&bl);
++         if (!kk_shader_serialize(&dev->vk, &s->vk, &bl) || bl.out_of_memory) {
++            refuses++;
++            blob_finish(&bl);
++            continue;
++         }
++         const int c = kk_banc_cmp_disque(dev, (const uint8_t *)s->vk.pipeline.cache_key, bl.data, bl.size);
++         blob_finish(&bl);
++         egaux += c == 1;
++         differents += c == 0;
++         absents += c < 0;
++         struct vk_pipeline_cache_object *o = vk_pipeline_cache_add_object(
++            pc, vk_pipeline_cache_object_ref(&s->vk.pipeline.cache_obj));
++         if (o == &s->vk.pipeline.cache_obj) {
++            fwrite(s->vk.pipeline.cache_key, KK_BASE_CLE, 1, fc);
++            pris++;
++            legers += l;
++         }
++         vk_pipeline_cache_object_unref(&dev->vk, o);
++      }
++   }
++   fclose(fc);
++   size_t taille = 0;
++   VkDevice vkd = vk_device_to_handle(&dev->vk);
++   VkPipelineCache vkpc = vk_pipeline_cache_to_handle(pc);
++   const int64_t t0 = os_time_get_nano();
++   vk_common_GetPipelineCacheData(vkd, vkpc, &taille, NULL);
++   void *donnees = malloc(taille ? taille : 1);
++   VkResult r = vk_common_GetPipelineCacheData(vkd, vkpc, &taille, donnees);
++   const double ms = (os_time_get_nano() - t0) / 1e6;
++   FILE *fd = fopen(f, "wb");
++   if (fd) {
++      fwrite(donnees, 1, taille, fd);
++      fclose(fd);
++   }
++   free(donnees);
++   fprintf(stderr, "kk: temoin legers (0501) : %u nuanceurs dans le VkPipelineCache (%u legers) ; serialises = entree "
++                   "disque %u, differents %u, sans entree %u, refuses %u ; vkGetPipelineCacheData %zu octets en %.1f ms "
++                   "(r=%d, %llu serialisations relues du disque)\n",
++           pris, legers, egaux, differents, absents, refuses, taille, ms, (int)r,
++           (unsigned long long)(atomic_load(&kk_stat_legers[10]) - relues0));
++   vk_pipeline_cache_destroy(pc, NULL);
++}
++
++static void
++kk_banc_temoin_relire(struct kk_device *dev, const char *f)
++{
++   int fd = open(f, O_RDONLY | O_CLOEXEC);
++   struct stat sb;
++   if (fd < 0 || fstat(fd, &sb) != 0) {
++      fprintf(stderr, "kk: temoin legers (0501) : %s illisible\n", f);
++      if (fd >= 0)
++         close(fd);
++      return;
++   }
++   void *donnees = malloc(sb.st_size ? sb.st_size : 1);
++   const bool lu = read(fd, donnees, sb.st_size) == sb.st_size;
++   close(fd);
++   char chemin[1100];
++   snprintf(chemin, sizeof(chemin), "%s.cles", f);
++   FILE *fc = fopen(chemin, "rb");
++   if (!lu || fc == NULL) {
++      free(donnees);
++      if (fc)
++         fclose(fc);
++      return;
++   }
++   VkPipelineCacheCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
++                                    .initialDataSize = sb.st_size, .pInitialData = donnees};
++   struct vk_pipeline_cache_create_info ci = {.pCreateInfo = &pci, .force_enable = true,
++                                              .skip_disk_cache = true};
++   struct vk_pipeline_cache *pc = vk_pipeline_cache_create(&dev->vk, &ci, NULL);
++   free(donnees);
++   if (pc == NULL) {
++      fclose(fc);
++      return;
++   }
++   unsigned cles = 0, trouves = 0, egaux = 0, differents = 0, sans_disque = 0, deser = 0, construits = 0;
++   uint8_t cle[KK_BASE_CLE];
++   while (fread(cle, KK_BASE_CLE, 1, fc) == 1) {
++      cles++;
++      struct vk_pipeline_cache_object *o =
++         vk_pipeline_cache_lookup_object(pc, cle, KK_BASE_CLE, &vk_raw_data_cache_object_ops, NULL);
++      if (o == NULL)
++         continue;
++      trouves++;
++      struct vk_raw_data_cache_object *raw = container_of(o, struct vk_raw_data_cache_object, base);
++      const int c = kk_banc_cmp_disque(dev, cle, raw->data, raw->data_size);
++      egaux += c == 1;
++      differents += c == 0;
++      sans_disque += c < 0;
++      struct blob_reader br;
++      blob_reader_init(&br, raw->data, raw->data_size);
++      struct vk_shader *out = NULL;
++      if (kk_deserialize_shader(&dev->vk, &br, dev->vk.physical->properties.shaderBinaryVersion,
++                                &dev->vk.alloc, &out) == VK_SUCCESS && out != NULL) {
++         deser++;
++         vk_cidre_shader_init_cache_obj(&dev->vk, out, cle);
++         struct kk_shader *s = container_of(out, struct kk_shader, vk);
++         kk_shader_wait_compiled(s);
++         const bool emule = s->info.stage == MESA_SHADER_VERTEX &&
++                            (s->info.has_gs || (s->info.vs.additional_stages_bits &
++                                                BITFIELD_BIT(MESA_SHADER_TESS_CTRL)));
++         if (!kk_shader_compile_failed(s) && (s->library != NULL || emule ||
++                                              s->info.stage == MESA_SHADER_COMPUTE))
++            construits++;
++         vk_pipeline_cache_object_unref(&dev->vk, &out->pipeline.cache_obj);
++      }
++      vk_pipeline_cache_object_unref(&dev->vk, o);
++   }
++   fclose(fc);
++   vk_pipeline_cache_destroy(pc, NULL);
++   fprintf(stderr, "kk: temoin legers relu (0501) : %u cles, %u objets trouves dans le VkPipelineCache ; = entree disque "
++                   "%u, differents %u, sans entree %u ; %u deserialises, %u bibliotheques construites\n",
++           cles, trouves, egaux, differents, sans_disque, deser, construits);
++}
++
++static void
+ kk_banc_bind(struct kk_device *dev, struct kk_rejeu_index *ix, const char *d)
+ {
+    struct kk_banc b = {0};
+@@ -6943,6 +7148,8 @@
+       fprintf(stderr, "kk: banc devinette (0494) : %u / %u variantes dessinees = cle de prechauffage ; "
+                       "autres : formats %u, cibles coupees %u, topologie %u, melange %u, masque d'ecriture %u\n",
+               dg[1], dg[0], dg[2], dg[3], dg[4], dg[5], dg[6]);
++   kk_banc_instantane(dev);
++   kk_banc_temoin_ecrire(dev, b.sh, 2 * b.crees);
+    free(dt);
+    for (unsigned k = 0; k < 2 * b.crees; k++)
+       vk_pipeline_cache_object_unref(&dev->vk, &b.sh[k]->pipeline.cache_obj);
+@@ -6971,6 +7178,15 @@
+    ix.fd_f = open(chemin, O_RDONLY | O_CLOEXEC);
+    kk_base_parcourir(chemin, KK_BASE_MAGIC_F, NULL, kk_rejeu_noter_f, &ix);
+ 
++   if (getenv("CIDRE_LEGERS_TEMOIN_RELIRE") != NULL) {
++      kk_banc_temoin_relire(dev, getenv("CIDRE_LEGERS_TEMOIN_RELIRE"));
++      if (ix.fd_n >= 0)
++         close(ix.fd_n);
++      if (ix.fd_f >= 0)
++         close(ix.fd_f);
++      ralloc_free(ix.ctx);
++      return;
++   }
+    if (kk_env_u("CIDRE_BANC_BIND", 0) != 0) {
+       kk_banc_bind(dev, &ix, d);
+       if (ix.fd_n >= 0)
+@@ -7188,10 +7404,243 @@
+    return brut;
+ }
+ 
++/* Cidre (0501) : nuanceurs relus legers. Diablo IV relit 30 000 a 42 000
++ * nuanceurs du cache disque (0430) et en lance moins de 1 % ; chacun gardait
++ * pour toute la vie du processus son AIR (msl_data.air, AIR direct) et son MSL
++ * compresse (cache_packed). CIDRE_RELUS_LEGERS=1 : l'AIR d'une bibliotheque
++ * paresseuse lue du cache disque est libere aussitot et relu du disque au
++ * premier lancement ; si la relecture echoue (entree evincee ou changee), la
++ * bibliotheque se fait depuis le MSL (repli MSL ordinaire de l'AIR direct).
++ * CIDRE_RELUS_LEGERS=2 : libere aussi le MSL compresse (pas de repli : une
++ * relecture ratee fait echouer la bibliotheque, dessins sautes).
++ * vkGetPipelineCacheData relit les blocs liberes du disque (rien n'est
++ * serialise a vide) ou refuse l'objet si la relecture echoue.
++ * Compteurs kk_stat_legers : [0] candidats, [1] octets AIR des candidats,
++ * [2] octets MSL compresse des candidats, [3] liberes, [4] octets liberes,
++ * [5] recharges, [6] ns de recharge, [7] ns max, [8] recharges sur le fil du
++ * bind, [9] relectures ratees, [10] serialisations relues, [11] serialisations
++ * refusees, [12] ns de hachage a la liberation, [13] ns des serialisations
++ * relues, [14] ns de recharge sur le fil du bind, [15] ns max sur le fil. */
++
++static unsigned
++kk_relus_legers(void)
++{
++   static int mode = -1;
++   if (mode < 0) {
++      const char *v = getenv("CIDRE_RELUS_LEGERS");
++      mode = v ? CLAMP(atoi(v), 0, 2) : 0;
++   }
++   return (unsigned)mode;
++}
++
+ static void
++kk_stat_max64(_Atomic uint64_t *m, uint64_t v)
++{
++   uint64_t c = atomic_load(m);
++   while (v > c && !atomic_compare_exchange_weak(m, &c, v))
++      ;
++}
++
++struct kk_leger_lu {
++   void *data;
++   const uint8_t *packed;
++   uint32_t packed_length;
++   const uint8_t *air;
++   uint32_t air_size;
++};
++
++/* Relit l'entree du cache disque de ce nuanceur et verifie que les blocs
++ * liberes (bits) sont ceux qui ont ete lus : longueurs, point d'entree,
++ * empreintes XXH3 ; le MSL compresse garde est compare octet a octet. Ne lit ni
++ * n'ecrit aucun champ que kk_leger_restaurer modifie (serialisation
++ * concurrente possible). lu->data est a liberer par free(). */
++static bool
++kk_leger_lire(struct kk_shader *shader, mesa_shader_stage stage, uint32_t bits,
++              struct kk_leger_lu *lu)
++{
++   memset(lu, 0, sizeof(*lu));
++   struct kk_device *dev = container_of(shader->vk.base.device, struct kk_device, vk);
++   struct disk_cache *cache = dev->vk.physical->disk_cache;
++   if (cache == NULL || stage != shader->info.stage)
++      return false;
++   cache_key key;
++   disk_cache_compute_key(cache, shader->vk.pipeline.cache_key,
++                          sizeof(shader->vk.pipeline.cache_key), key);
++   size_t taille = 0;
++   lu->data = disk_cache_get(cache, key, &taille);
++   if (lu->data == NULL)
++      return false;
++   struct blob_reader r;
++   blob_reader_init(&r, lu->data, taille);
++   struct kk_shader_info info;
++   blob_copy_bytes(&r, &info, sizeof(info));
++   const uint32_t el = blob_read_uint32(&r);
++   const uint32_t cl = blob_read_uint32(&r);
++   const uint32_t pl = blob_read_uint32(&r);
++   const char *ep = blob_read_bytes(&r, el);
++   lu->packed = blob_read_bytes(&r, pl ? pl : cl);
++   lu->packed_length = pl;
++   if (kk_air_direct_enabled()) {
++      lu->air_size = blob_read_uint32(&r);
++      if (lu->air_size)
++         lu->air = blob_read_bytes(&r, lu->air_size);
++   }
++   const struct msl_compile_data *data = &shader->msl_data[stage];
++   bool ok = !r.overrun && info.stage == shader->info.stage && pl != 0 &&
++             pl == shader->cache_packed_length[stage] &&
++             cl == shader->msl_brut_length[stage] && data->entrypoint_name != NULL &&
++             el == strlen(data->entrypoint_name) + 1 && memcmp(ep, data->entrypoint_name, el) == 0;
++   if (ok && (bits & KK_LEGER_AIR))
++      ok = lu->air != NULL && lu->air_size == shader->leger_air_size &&
++           XXH3_64bits(lu->air, lu->air_size) == shader->leger_air_xxh;
++   if (ok && (bits & KK_LEGER_MSL))
++      ok = XXH3_64bits(lu->packed, pl) == shader->leger_msl_xxh;
++   else if (ok)
++      ok = shader->cache_packed[stage] != NULL &&
++           memcmp(lu->packed, shader->cache_packed[stage], pl) == 0;
++   if (!ok) {
++      free(lu->data);
++      memset(lu, 0, sizeof(*lu));
++   }
++   return ok;
++}
++
++/* Apres kk_msl_compacter (bibliotheque paresseuse relue du cache disque). */
++static void
++kk_leger_liberer(struct kk_shader *shader, mesa_shader_stage stage)
++{
++   struct msl_compile_data *data = &shader->msl_data[stage];
++   if (stage != shader->info.stage || !shader->msl_differe[stage])
++      return;
++   atomic_fetch_add(&kk_stat_legers[0], 1);
++   atomic_fetch_add(&kk_stat_legers[1], data->air ? data->air_size : 0);
++   atomic_fetch_add(&kk_stat_legers[2], shader->cache_packed_length[stage]);
++   const unsigned mode = kk_relus_legers();
++   if (mode == 0 || !vk_cidre_relu_disque)
++      return;
++   const int64_t t0 = os_time_get_nano();
++   uint32_t bits = 0;
++   uint64_t octets = 0;
++   if (data->air != NULL && data->air_size != 0) {
++      shader->leger_air_xxh = XXH3_64bits(data->air, data->air_size);
++      shader->leger_air_size = data->air_size;
++      octets += data->air_size;
++      ralloc_free((void *)data->air);
++      data->air = NULL;
++      data->air_size = 0;
++      bits |= KK_LEGER_AIR;
++   }
++   if (mode >= 2 && shader->cache_packed[stage] != NULL &&
++       shader->cache_packed_length[stage] != 0) {
++      shader->leger_msl_xxh = XXH3_64bits(shader->cache_packed[stage],
++                                          shader->cache_packed_length[stage]);
++      octets += shader->cache_packed_length[stage];
++      free(shader->cache_packed[stage]);
++      shader->cache_packed[stage] = NULL;
++      bits |= KK_LEGER_MSL;
++   }
++   if (bits == 0)
++      return;
++   atomic_store(&shader->leger, bits);
++   atomic_fetch_add(&kk_stat_legers[3], 1);
++   atomic_fetch_add(&kk_stat_legers[4], octets);
++   atomic_fetch_add(&kk_stat_legers[12], (uint64_t)(os_time_get_nano() - t0));
++}
++
++/* Au premier besoin (kk_msl_restaurer, avant kk_new_library) : remet les
++ * blocs liberes. Faux seulement si le MSL compresse manque (mode 2) : sans
++ * AIR, la bibliotheque se fait depuis le MSL. */
++static bool
++kk_leger_restaurer(struct kk_shader *shader, mesa_shader_stage stage)
++{
++   const uint32_t bits = atomic_load(&shader->leger);
++   if (stage != shader->info.stage || (bits & (KK_LEGER_AIR | KK_LEGER_MSL)) == 0)
++      return true;
++   if (bits & KK_LEGER_ECHEC)
++      return (bits & KK_LEGER_MSL) == 0;
++   const int64_t t0 = os_time_get_nano();
++   struct kk_leger_lu lu;
++   bool ok = kk_leger_lire(shader, stage, bits, &lu);
++   void *packed = NULL;
++   if (ok && (bits & KK_LEGER_MSL)) {
++      packed = malloc(lu.packed_length);
++      ok = packed != NULL;
++      if (ok)
++         memcpy(packed, lu.packed, lu.packed_length);
++   }
++   struct msl_compile_data *data = &shader->msl_data[stage];
++   void *air = NULL;
++   if (ok && (bits & KK_LEGER_AIR)) {
++      air = ralloc_memdup(data->code, lu.air, lu.air_size);
++      ok = air != NULL;
++   }
++   free(lu.data);
++   const uint64_t ns = (uint64_t)(os_time_get_nano() - t0);
++   if (!ok) {
++      free(packed);
++      ralloc_free(air);
++      atomic_fetch_or(&shader->leger, KK_LEGER_ECHEC);
++      atomic_fetch_add(&kk_stat_legers[9], 1);
++      if (getenv("MESA_KK_COMPILE_STATS") != NULL && atomic_load(&kk_stat_legers[9]) <= 10)
++         fprintf(stderr, "kk: relu leger (0501) : relecture du cache disque ratee (etape %d), %s (10 premieres)\n",
++                 (int)stage, (bits & KK_LEGER_MSL) ? "bibliotheque perdue" : "repli MSL");
++      return (bits & KK_LEGER_MSL) == 0;
++   }
++   if (packed != NULL)
++      shader->cache_packed[stage] = packed;
++   if (air != NULL) {
++      data->air = air;
++      data->air_size = shader->leger_air_size;
++   }
++   atomic_store(&shader->leger, 0);
++   atomic_fetch_add(&kk_stat_legers[5], 1);
++   atomic_fetch_add(&kk_stat_legers[6], ns);
++   kk_stat_max64(&kk_stat_legers[7], ns);
++   if (kk_fil_appelant) {
++      atomic_fetch_add(&kk_stat_legers[8], 1);
++      atomic_fetch_add(&kk_stat_legers[14], ns);
++      kk_stat_max64(&kk_stat_legers[15], ns);
++   }
++   return true;
++}
++
++/* Serialisation d'une etape legere : memes octets que kk_msl_serialize avec
++ * les blocs en memoire, tires de l'entree relue du disque. */
++static bool
++kk_leger_serialiser(struct kk_shader *shader, mesa_shader_stage stage,
++                    uint32_t bits, struct blob *blob)
++{
++   const int64_t t0 = os_time_get_nano();
++   struct kk_leger_lu lu;
++   if (!kk_leger_lire(shader, stage, bits, &lu)) {
++      atomic_fetch_add(&kk_stat_legers[11], 1);
++      return false;
++   }
++   const struct msl_compile_data *data = &shader->msl_data[stage];
++   const uint32_t entrypoint_length = strlen(data->entrypoint_name) + 1;
++   blob_write_uint32(blob, entrypoint_length);
++   blob_write_uint32(blob, shader->msl_brut_length[stage]);
++   blob_write_uint32(blob, lu.packed_length);
++   blob_write_bytes(blob, data->entrypoint_name, entrypoint_length);
++   blob_write_bytes(blob, lu.packed, lu.packed_length);
++   if (kk_air_direct_enabled()) {
++      blob_write_uint32(blob, lu.air ? lu.air_size : 0);
++      if (lu.air)
++         blob_write_bytes(blob, lu.air, lu.air_size);
++   }
++   free(lu.data);
++   atomic_fetch_add(&kk_stat_legers[10], 1);
++   atomic_fetch_add(&kk_stat_legers[13], (uint64_t)(os_time_get_nano() - t0));
++   return true;
++}
++
++static bool
+ kk_msl_serialize(struct kk_shader *shader, mesa_shader_stage stage,
+                  struct blob *blob)
+ {
++   const uint32_t leger = stage == shader->info.stage ? atomic_load(&shader->leger) : 0;
++   if (leger & (KK_LEGER_AIR | KK_LEGER_MSL))
++      return kk_leger_serialiser(shader, stage, leger, blob);
+    struct msl_compile_data *data = &shader->msl_data[stage];
+    uint32_t entrypoint_length = strlen(data->entrypoint_name) + 1;
+    uint32_t code_length = strlen(data->code) + 1;
+@@ -7246,6 +7695,7 @@
+       if (data->air)
+          blob_write_bytes(blob, data->air, data->air_size);
+    }
++   return true;
+ }
+ 
+ static bool
+@@ -7262,7 +7712,10 @@
+    }
+ 
+    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
+-   kk_msl_serialize(shader, shader->info.stage, blob);
++   if (!kk_msl_serialize(shader, shader->info.stage, blob)) {
++      atomic_fetch_add(&kk_stat_disque[5], 1);
++      return false;
++   }
+    if (shader->info.stage == MESA_SHADER_VERTEX) {
+       u_foreach_bit(stage, shader->info.vs.additional_stages_bits) {
+          kk_msl_serialize(shader, stage, blob);
+@@ -7353,6 +7806,7 @@
+    ralloc_free((void *)data->code);
+    data->code = tenant;
+    shader->msl_differe[stage] = true;
++   kk_leger_liberer(shader, stage);
+ }
+ 
+ static bool
+@@ -7360,6 +7814,8 @@
+ {
+    if (!shader->msl_differe[stage])
+       return true;
++   if (!kk_leger_restaurer(shader, stage))
++      return false;
+    struct msl_compile_data *data = &shader->msl_data[stage];
+    const uint32_t n = shader->msl_brut_length[stage];
+    char *code = ralloc_array(NULL, char, n);
+diff -ru a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+--- a/src/kosmickrisp/vulkan/kk_shader.h	2026-11-23 07:59:49
++++ b/src/kosmickrisp/vulkan/kk_shader.h	2026-11-23 08:15:09
+@@ -194,6 +194,11 @@
+ 
+ struct kk_rp_variant_key;
+ 
++/* Cidre (0501) : kk_shader::leger. */
++#define KK_LEGER_AIR   (1u << 0)
++#define KK_LEGER_MSL   (1u << 1)
++#define KK_LEGER_ECHEC (1u << 2)
++
+ struct kk_shader {
+    struct vk_shader vk;
+ 
+@@ -239,6 +244,15 @@
+     * ~35 000 nuanceurs relus d'un cache rempli gardaient ~3 Go de MSL. */
+    uint32_t msl_brut_length[MESA_SHADER_STAGES];
+    bool msl_differe[MESA_SHADER_STAGES];
++   /* Cidre (0501) : nuanceur paresseux relu du cache disque (0430), etape
++    * info.stage seulement : KK_LEGER_AIR / KK_LEGER_MSL = AIR / MSL compresse
++    * liberes apres la lecture, relus du cache disque (cle
++    * vk.pipeline.cache_key) au premier besoin ; KK_LEGER_ECHEC = relecture
++    * ratee. Empreintes XXH3 et longueur des blocs liberes, pour verifier que
++    * l'entree relue est bien celle qui a ete lue. */
++   _Atomic uint32_t leger;
++   uint32_t leger_air_size;
++   uint64_t leger_air_xxh, leger_msl_xxh;
+    /* The programs poly_nir_lower_gs() produces alongside the main one. */
+    struct msl_compile_data gs_msl_data[KK_GS_PROGRAM_MAX];
+ 
+diff -ru a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
+--- a/src/vulkan/runtime/vk_pipeline_cache.c	2026-11-23 07:59:49
++++ b/src/vulkan/runtime/vk_pipeline_cache.c	2026-11-23 08:15:09
+@@ -94,6 +94,8 @@
+    vk_free(&device->alloc, data_obj);
+ }
+ 
++_Thread_local bool vk_cidre_relu_disque;
++
+ const struct vk_pipeline_cache_object_ops vk_raw_data_cache_object_ops = {
+    .serialize = vk_raw_data_cache_object_serialize,
+    .deserialize = vk_raw_data_cache_object_deserialize,
+@@ -376,10 +378,12 @@
+          size_t data_size;
+          uint8_t *data = disk_cache_get(disk_cache, cache_key, &data_size);
+          if (data) {
++            vk_cidre_relu_disque = true;
+             object = vk_pipeline_cache_object_deserialize(cache,
+                                                           key_data, key_size,
+                                                           data, data_size,
+                                                           ops);
++            vk_cidre_relu_disque = false;
+             free(data);
+             if (object != NULL) {
+                return vk_pipeline_cache_insert_object(cache, object);
+diff -ru a/src/vulkan/runtime/vk_pipeline_cache.h b/src/vulkan/runtime/vk_pipeline_cache.h
+--- a/src/vulkan/runtime/vk_pipeline_cache.h	2026-11-23 07:59:49
++++ b/src/vulkan/runtime/vk_pipeline_cache.h	2026-11-23 08:15:09
+@@ -321,6 +321,11 @@
+ 
+ extern const struct vk_pipeline_cache_object_ops vk_raw_data_cache_object_ops;
+ 
++/* Cidre (0501) : vrai pendant la deserialisation d'un objet lu du cache disque
++ * (vk_pipeline_cache_lookup_object) : le pilote sait que l'objet peut y etre
++ * relu par sa cle. */
++extern _Thread_local bool vk_cidre_relu_disque;
++
+ #ifdef __cplusplus
+ }
+ #endif
